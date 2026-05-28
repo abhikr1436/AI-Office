@@ -269,6 +269,13 @@ async function checkGoogleRank(keyword, domain = 'quantumqbit.in') {
     }
 
     const uniqueLinks = Array.from(new Set(links));
+    
+    // If no links are extracted, Google likely served a "Browser not supported" or JS-redirect page.
+    if (uniqueLinks.length === 0) {
+      console.log(`No search result links extracted for "${keyword}". Google may have served a redirect or consent page. Falling back to simulator.`);
+      return simulateKeywordRank(keyword);
+    }
+
     const index = uniqueLinks.findIndex(link => link.toLowerCase().includes(domain.toLowerCase()));
     
     if (index !== -1) {
@@ -836,6 +843,8 @@ async function executeDeployment(res, db, task) {
         const commitMsg = `AI Office: Automated deployment of blog post "${newPostTitle}"`;
         await execPromise(`git add . && git commit -m "${commitMsg}" && git push origin master`, { cwd: websitePath });
         deployLog += ` and successfully pushed changes to GitHub origin master.`;
+        // Trigger live verification check in the background
+        verifyLiveStatus('blog', slug, newPostTitle, task.id);
       } catch (gitErr) {
         console.error("Git automation failed", gitErr);
         deployLog += ` but Git push to GitHub master failed (Check local Git credentials).`;
@@ -852,6 +861,8 @@ async function executeDeployment(res, db, task) {
       // Push code changes if any were actually made to files by the developer agent
       await execPromise(`git add . && git commit -m "AI Office: Automated feature commit for '${task.title}'" && git push origin master`, { cwd: websitePath });
       deployLog += ` and successfully pushed layout updates to GitHub origin master.`;
+      // Trigger live verification check in the background
+      verifyLiveStatus('feature', 'homepage', task.title, task.id);
     } catch (err) {
       deployLog = `Feature deployment build checks failed: ${err.message}`;
       deployFailed = true;
@@ -874,6 +885,71 @@ async function executeDeployment(res, db, task) {
   writeDB(db);
 
   res.json({ success: !deployFailed, task, deployLog });
+}
+
+// Helper to append a system message to database chat logs
+function addSystemMsg(sender, text, taskId = null) {
+  const db = readDB();
+  db.chatLogs.push({
+    id: 'msg-' + Date.now() + Math.random(),
+    sender,
+    text,
+    timestamp: new Date().toISOString(),
+    taskId
+  });
+  writeDB(db);
+}
+
+// Verification helper to check if a blog/tool is live on quantumqbit.in
+async function verifyLiveStatus(type, slug, title, taskId = null) {
+  const url = type === 'blog' 
+    ? `https://quantumqbit.in/blogs/${slug}` 
+    : `https://quantumqbit.in/`; // default homepage check for features
+  
+  console.log(`Starting live verification for ${type} "${title}" at ${url}...`);
+  
+  // Wait initially for 60 seconds to let GitHub Actions CI/CD compile and deploy the site
+  let attempts = 5;
+  let delay = 30000; // 30 seconds interval
+  
+  const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+  
+  // Log verification initiated
+  addSystemMsg('Deployer', `Verification checker initiated. I will query ${url} every 30 seconds to check if your updates are live...`, taskId);
+
+  // Wait 60s before first attempt
+  await sleep(60000);
+
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      console.log(`Verification attempt ${i}/${attempts} for ${url}...`);
+      const response = await fetch(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
+        }
+      });
+
+      if (response.ok) {
+        const html = await response.text();
+        
+        // For blogs, the HTML should contain the title or the slug identifier
+        const isLive = html.toLowerCase().includes(title.toLowerCase()) || html.toLowerCase().includes(slug.toLowerCase());
+        
+        if (isLive) {
+          addSystemMsg('Deployer', `✅ CONFIRMED LIVE: The new ${type} "${title}" is now publicly live and active at: ${url}`, taskId);
+          return;
+        }
+      }
+    } catch (err) {
+      console.error(`Verification attempt ${i} failed:`, err.message);
+    }
+    
+    if (i < attempts) {
+      await sleep(delay);
+    }
+  }
+
+  addSystemMsg('Deployer', `⚠️ UNVERIFIED: Changes pushed to GitHub, but could not confirm live status for "${title}" at ${url} after 3 minutes. The GitHub Action build might still be running.`, taskId);
 }
 
 function getCategoryNameFromId(id) {
